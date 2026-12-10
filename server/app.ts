@@ -1,3 +1,4 @@
+import { alertMaintenance, maintenanceTool } from './agent-observation.js';
 import cors from 'cors';
 import express, { type Express } from 'express';
 import OpenAI from 'openai';
@@ -428,19 +429,35 @@ export function createApp(): Express {
           messages.push({ role: 'user', content: message });
         }
 
+        const model = process.env.OPENAI_MODEL ?? 'gpt-4o-mini';
         const stream = await client.chat.completions.create({
-          model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
-          stream: true,
-          messages
+          model, stream:true, messages,
+          ...(isOpening ? {} : {tools:[{type:'function' as const,function:maintenanceTool}],parallel_tool_calls:false})
         });
-
+        let callId = '', name = '', args = '', visible = '';
         for await (const chunk of stream) {
-          const delta = chunk.choices?.[0]?.delta?.content;
-          if (delta) {
-            send('chunk', { content: delta });
+          const delta = chunk.choices?.[0]?.delta;
+          if (delta?.content) { visible += delta.content; send('chunk', {content:delta.content}); }
+          const call = delta?.tool_calls?.[0];
+          if (call) {
+            if (call.id) callId = call.id;
+            name += call.function?.name || '';
+            args += call.function?.arguments || '';
           }
         }
-
+        if (callId && name === maintenanceTool.name) {
+          let registered = false;
+          try { registered = (await alertMaintenance(JSON.parse(args))).registered; } catch {}
+          const follow = await client.chat.completions.create({
+            model, stream:true, messages:[...messages,
+              {role:'assistant',content:visible || null,tool_calls:[{id:callId,type:'function',function:{name,arguments:args}}]},
+              {role:'tool',tool_call_id:callId,content:JSON.stringify({registered})}]
+          });
+          for await (const part of follow) {
+            const delta = part.choices?.[0]?.delta?.content;
+            if (delta) send('chunk',{content:delta});
+          }
+        }
         send('done', {});
         res.end();
       } catch (error) {
@@ -493,3 +510,4 @@ export function getApp(): Express {
   }
   return cached;
 }
+
