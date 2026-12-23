@@ -30,8 +30,12 @@ export async function streamChat({
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(errorText || `Chat request failed (${response.status})`);
+    throw new Error(`Chat request failed (${response.status})`);
+  }
+
+  const mediaType = response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
+  if (mediaType !== 'text/event-stream') {
+    throw new Error('Chat did not return a streaming response.');
   }
 
   const reader = response.body?.getReader();
@@ -40,42 +44,59 @@ export async function streamChat({
   }
 
   const decoder = new TextDecoder();
+  const frameBoundary = /\r?\n\r?\n/;
   let buffer = '';
+  let receivedText = false;
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const events = buffer.split('\n\n');
-    buffer = events.pop() ?? '';
-
-    for (const rawEvent of events) {
-      const lines = rawEvent.split('\n');
-      let eventName = 'message';
-      let dataLine = '';
-
-      for (const line of lines) {
-        if (line.startsWith('event: ')) {
-          eventName = line.slice(7).trim();
-        } else if (line.startsWith('data: ')) {
-          dataLine = line.slice(6);
-        }
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        throw new Error('Chat disconnected before completing its answer.');
       }
 
-      if (!dataLine) continue;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary = frameBoundary.exec(buffer);
 
-      try {
-        const payload = JSON.parse(dataLine);
-        if (eventName === 'chunk' && typeof payload.content === 'string') {
-          onChunk(payload.content);
-        } else if (eventName === 'error') {
-          throw new Error(payload.message ?? 'Chat stream error');
+      while (boundary) {
+        const frame = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        let eventName = 'message';
+        const dataLines: string[] = [];
+
+        for (const line of frame.split(/\r?\n/)) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
         }
-      } catch (parseError) {
-        if (parseError instanceof SyntaxError) continue;
-        throw parseError;
+
+        if (eventName === 'error') {
+          throw new Error('Chat could not complete the answer. Try again.');
+        }
+        if (eventName === 'done') {
+          if (!receivedText) throw new Error('Chat returned an empty answer.');
+          return;
+        }
+        if (eventName === 'chunk') {
+          let content: unknown;
+          try {
+            content = JSON.parse(dataLines.join('\n'))?.content;
+          } catch {
+            throw new Error('Chat returned an invalid streaming message.');
+          }
+          if (typeof content !== 'string') {
+            throw new Error('Chat returned an invalid streaming message.');
+          }
+          if (content) {
+            receivedText = true;
+            onChunk(content);
+          }
+        }
+        boundary = frameBoundary.exec(buffer);
       }
     }
+  } finally {
+    const cancellation = reader.cancel().catch(() => {});
+    reader.releaseLock();
+    await cancellation;
   }
 }
